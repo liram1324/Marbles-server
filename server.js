@@ -110,7 +110,9 @@ class Conn {
     }
     if (m.op === 'host') {
       let code;
-      do { code = Array.from(crypto.randomBytes(6), b => ALPHABET[b & 31]).join(''); } while (rooms.has(code));
+      // marbles sends no length (6 chars); escape nadav asks for 4
+      const n = (m.len | 0) >= 4 && (m.len | 0) <= 8 ? (m.len | 0) : 6;
+      do { code = Array.from(crypto.randomBytes(n), b => ALPHABET[b & 31]).join(''); } while (rooms.has(code));
       const room = {host: this, peers: new Map(), created: Date.now(), code};
       rooms.set(code, room);
       this.room = room; this.id = 1;
