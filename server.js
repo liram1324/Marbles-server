@@ -11,6 +11,18 @@ const MAX_FRAME = 8 * 1024 * 1024;
 
 const rooms = new Map(); // code -> { host: Conn, peers: Map<id, Conn>, created }
 
+// ---------------------------------------------------------------- presence + admin
+// כל משחק פתוח מתחבר ומדווח שם/רמה. המנהל (עם סיסמה) יכול לחפש שחקן ולשלוח לו מתנות.
+const ADMIN_HASH = process.env.ADMIN_HASH || 'e5fa1dc90b60ebcdff43a03d0a7ecb3a34c4726e72f04136dbd18843445f471f';
+const online = new Map();   // uid -> Conn
+const known = new Map();    // uid -> {uid, name, level, marbles, last}
+const pending = new Map();  // uid -> [cmd]  (נשלח כשהשחקן יתחבר)
+const cleanUid = u => String(u || '').replace(/[^a-zA-Z0-9]/g, '').slice(0, 32);
+function playerInfo(uid) {
+  const k = known.get(uid);
+  return k ? {uid, name: k.name, level: k.level, marbles: k.marbles, online: online.has(uid), last: k.last} : null;
+}
+
 // ---------------------------------------------------------------- tiny WebSocket implementation
 class Conn {
   constructor(socket) {
@@ -22,6 +34,9 @@ class Conn {
     this.room = null;
     this.id = 0;
     this.alive = true;
+    this.uid = '';
+    this.admin = false;
+    this.badPass = 0;
     socket.setNoDelay(true);
     socket.on('data', d => this.onData(d));
     socket.on('close', () => this.onClose());
@@ -100,7 +115,63 @@ class Conn {
     if (target > 0) { const p = room.peers.get(target); if (p) p.sendBinary(out); return; }
     for (const [id, p] of room.peers) if (target === 0 || id !== -target) p.sendBinary(out);
   }
+  onPresence(m) {
+    if (m.op === 'hello' || m.op === 'status') {
+      const uid = cleanUid(m.uid);
+      if (!uid) return;
+      if (m.op === 'hello') {
+        if (this.uid && this.uid !== uid && online.get(this.uid) === this) online.delete(this.uid);
+        const old = online.get(uid);
+        if (old && old !== this) old.uid = '';
+        this.uid = uid;
+        online.set(uid, this);
+      }
+      if (this.uid !== uid) return;
+      known.set(uid, {name: String(m.name || '').slice(0, 24), level: m.level | 0, marbles: m.marbles | 0, last: Date.now()});
+      if (m.op === 'hello') {
+        const q = pending.get(uid);
+        if (q) { pending.delete(uid); for (const cmd of q) this.sendJSON({op: 'grant', cmd}); }
+      }
+      return true;
+    }
+    if (m.op === 'admin_auth') {
+      const h = crypto.createHash('sha256').update(String(m.pass || '')).digest('hex');
+      if (h === ADMIN_HASH) { this.admin = true; this.sendJSON({op: 'admin_ok'}); log('admin logged in'); }
+      else { this.badPass++; this.sendJSON({op: 'admin_denied'}); if (this.badPass >= 5) this.close(1008); }
+      return true;
+    }
+    if (m.op === 'admin_list') {
+      if (!this.admin) return true;
+      const q = String(m.q || '').trim().toLowerCase();
+      const out = [];
+      for (const uid of known.keys()) {
+        const p = playerInfo(uid);
+        if (uid === this.uid) continue;
+        if (q && !p.name.toLowerCase().includes(q)) continue;
+        out.push(p);
+      }
+      out.sort((a, b) => (b.online - a.online) || (b.last - a.last));
+      this.sendJSON({op: 'admin_list', players: out.slice(0, 40)});
+      return true;
+    }
+    if (m.op === 'admin_cmd') {
+      if (!this.admin) return true;
+      const uid = cleanUid(m.uid);
+      if (!uid || typeof m.cmd !== 'object' || !m.cmd) return true;
+      const c = online.get(uid);
+      if (c) c.sendJSON({op: 'grant', cmd: m.cmd});
+      else {
+        const q = pending.get(uid) || [];
+        if (q.length < 50) q.push(m.cmd);
+        pending.set(uid, q);
+      }
+      this.sendJSON({op: 'admin_sent', uid, online: !!c});
+      return true;
+    }
+    return false;
+  }
   onControl(m) {
+    if (!this.room && this.onPresence(m)) return;
     if (this.room) {
       if (m.op === 'kick' && this === this.room.host) {
         const p = this.room.peers.get(m.id | 0);
@@ -110,9 +181,7 @@ class Conn {
     }
     if (m.op === 'host') {
       let code;
-      // marbles sends no length (6 chars); escape nadav asks for 4
-      const n = (m.len | 0) >= 4 && (m.len | 0) <= 8 ? (m.len | 0) : 6;
-      do { code = Array.from(crypto.randomBytes(n), b => ALPHABET[b & 31]).join(''); } while (rooms.has(code));
+      do { code = Array.from(crypto.randomBytes(6), b => ALPHABET[b & 31]).join(''); } while (rooms.has(code));
       const room = {host: this, peers: new Map(), created: Date.now(), code};
       rooms.set(code, room);
       this.room = room; this.id = 1;
@@ -134,6 +203,7 @@ class Conn {
     }
   }
   leave() {
+    if (this.uid && online.get(this.uid) === this) online.delete(this.uid);
     const room = this.room;
     if (!room) return;
     this.room = null;
@@ -153,7 +223,7 @@ function log(s) { console.log(new Date().toISOString(), s); }
 // ---------------------------------------------------------------- HTTP + upgrade
 const server = http.createServer((req, res) => {
   res.writeHead(200, {'Content-Type': 'text/plain; charset=utf-8', 'Access-Control-Allow-Origin': '*'});
-  res.end(`Marbles relay OK · ${rooms.size} rooms\n`);
+  res.end(`Marbles relay OK · ${rooms.size} rooms · ${online.size} online\n`);
 });
 
 server.on('upgrade', (req, socket) => {
